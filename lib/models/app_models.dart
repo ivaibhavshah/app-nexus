@@ -133,6 +133,7 @@ class AndroidAppInfo {
   final int totalTimeForegroundMs;
   final int launchCount;
   final double memoryMb;
+  final int storageBytes;
   final String? apkPath;
 
   const AndroidAppInfo({
@@ -144,6 +145,7 @@ class AndroidAppInfo {
     required this.totalTimeForegroundMs,
     required this.launchCount,
     required this.memoryMb,
+    this.storageBytes = 0,
     this.apkPath,
   });
 }

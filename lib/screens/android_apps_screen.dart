@@ -100,6 +100,8 @@ class _AndroidAppsScreenState extends State<AndroidAppsScreen> {
       filtered.sort((a, b) => b.memoryMb.compareTo(a.memoryMb));
     } else if (_sortBy == 'name') {
       filtered.sort((a, b) => a.label.compareTo(b.label));
+    } else if (_sortBy == 'storage') {
+      filtered.sort((a, b) => b.storageBytes.compareTo(a.storageBytes));
     }
 
     return Padding(
@@ -189,6 +191,7 @@ class _AndroidAppsScreenState extends State<AndroidAppsScreen> {
                 dropdownColor: NexusColors.bgCard,
                 items: const [
                   DropdownMenuItem(value: 'usage', child: Text('Sort: Usage Time')),
+                  DropdownMenuItem(value: 'storage', child: Text('Sort: Storage Usage')),
                   DropdownMenuItem(value: 'ram', child: Text('Sort: RAM Usage')),
                   DropdownMenuItem(value: 'name', child: Text('Sort: Name')),
                 ],
@@ -224,8 +227,10 @@ class _AndroidAppsScreenState extends State<AndroidAppsScreen> {
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 crossAxisAlignment: CrossAxisAlignment.end,
                                 children: [
-                                  Text(formatDurationMs(app.totalTimeForegroundMs),
-                                      style: const TextStyle(color: NexusColors.cyan, fontSize: 12)),
+                                  Text(
+                                    '${formatDurationMs(app.totalTimeForegroundMs)}${app.storageBytes > 0 ? ' • ${formatBytes(app.storageBytes)}' : ''}',
+                                    style: const TextStyle(color: NexusColors.cyan, fontSize: 12),
+                                  ),
                                   Text(app.memoryMb > 0 ? '${app.memoryMb} MB RAM' : 'Idle',
                                       style: TextStyle(
                                         color: app.memoryMb > 0 ? NexusColors.green : NexusColors.textMuted,

@@ -34,12 +34,16 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
   int _transferDone = 0;
   int _transferTotal = 0;
   String _transferFile = '';
+  String _progressAction = 'Transferring';
   AndroidMediaCategory? _selectedCat = AndroidMediaCategory.images;
   bool _galleryView = true;
   String _search = '';
   String _sortBy = 'newest';
   final Set<String> _selected = {};
   final Map<String, Uint8List> _thumbs = {};
+  final Map<String, String> _videoThumbPaths = {};
+  final Set<String> _thumbPending = {};
+  int _activeThumbLoads = 0;
 
   @override
   void initState() {
@@ -62,6 +66,8 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.device?.id != widget.device?.id) {
       _thumbs.clear();
+      _videoThumbPaths.clear();
+      _thumbPending.clear();
       _loadMedia();
     }
   }
@@ -80,22 +86,58 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
         _selected.clear();
         _loading = false;
       });
-      _loadThumbnails(dev.id, list);
+      if (list.any((i) => i.category == AndroidMediaCategory.videos)) {
+        widget.adb.listVideoThumbnails(dev.id).then((map) {
+          if (mounted && map.isNotEmpty) {
+            setState(() => _videoThumbPaths.addAll(map));
+          }
+        });
+      }
     }
   }
 
-  Future<void> _loadThumbnails(String deviceId, List<AndroidMediaItem> items) async {
-    final imgs = items
-        .where((i) => i.category == AndroidMediaCategory.images && i.sizeBytes < 12 * 1024 * 1024)
-        .take(60)
-        .toList();
-    for (final img in imgs) {
-      if (_thumbs.containsKey(img.path)) continue;
-      final bytes = await widget.adb.previewImageBytes(deviceId, img.path);
-      if (bytes != null && mounted) {
-        setState(() => _thumbs[img.path] = bytes);
+  void _removeItemsLocally(Iterable<String> paths) {
+    final removed = paths.toSet();
+    if (removed.isEmpty || !mounted) return;
+    setState(() {
+      _items.removeWhere((i) => removed.contains(i.path));
+      _selected.removeAll(removed);
+      for (final p in removed) {
+        _thumbs.remove(p);
+        _thumbPending.remove(p);
       }
+    });
+  }
+
+  void _requestThumb(String deviceId, AndroidMediaItem item) {
+    final String? targetPath;
+    if (item.category == AndroidMediaCategory.images) {
+      if (item.sizeBytes >= 20 * 1024 * 1024) return;
+      targetPath = item.path;
+    } else if (item.category == AndroidMediaCategory.videos) {
+      targetPath = _videoThumbPaths[item.path];
+      if (targetPath == null) return;
+    } else {
+      return;
     }
+
+    if (_thumbs.containsKey(item.path) || _thumbPending.contains(item.path)) return;
+    if (_activeThumbLoads >= 4) return;
+
+    _thumbPending.add(item.path);
+    _activeThumbLoads++;
+    widget.adb.previewImageBytes(deviceId, targetPath).then((bytes) {
+      _activeThumbLoads--;
+      _thumbPending.remove(item.path);
+      if (bytes != null && mounted) {
+        setState(() {
+          if (_thumbs.length >= 200) {
+            _thumbs.remove(_thumbs.keys.first);
+          }
+          _thumbs[item.path] = bytes;
+        });
+      }
+    });
   }
 
   Future<void> _browseDest() async {
@@ -203,7 +245,7 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
       });
     }
     widget.onToast(res.message, error: !res.ok);
-    if (moveFiles && res.ok) _loadMedia();
+    if (moveFiles && res.ok) _removeItemsLocally(_items.map((e) => e.path).toList());
   }
 
   Future<void> _bulkTransfer(bool moveFiles) async {
@@ -211,15 +253,16 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
     if (dev == null || _selected.isEmpty) return;
     final dest = _destCtrl.text.trim();
     if (dest.isEmpty) return;
+    final targets = _selected.toList();
     setState(() {
       _busy = true;
       _transferDone = 0;
-      _transferTotal = _selected.length;
+      _transferTotal = targets.length;
       _transferFile = 'Starting...';
     });
     final res = await widget.adb.transferMultiple(
       dev.id,
-      _selected.toList(),
+      targets,
       dest,
       moveFiles: moveFiles,
       onProgress: (done, total, file) {
@@ -239,7 +282,40 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
       });
     }
     widget.onToast(res.message, error: !res.ok);
-    if (moveFiles && res.ok) _loadMedia();
+    if (moveFiles && res.ok) _removeItemsLocally(targets);
+  }
+
+  Future<void> _previewVideo(AndroidMediaItem item) async {
+    final dev = widget.device;
+    if (dev == null) return;
+    final url = await widget.adb.startVideoStreamUrl(dev.id, item);
+
+    // Prefer VLC / mpv if installed so HEVC (H.265) phone videos play without Microsoft Store codecs.
+    const players = [
+      r'C:\Program Files\VideoLAN\VLC\vlc.exe',
+      r'C:\Program Files (x86)\VideoLAN\VLC\vlc.exe',
+      r'C:\Program Files\mpv\mpv.exe',
+    ];
+    for (final p in players) {
+      if (await File(p).exists()) {
+        await Process.start(p, [url], mode: ProcessStartMode.detached);
+        return;
+      }
+    }
+
+    // Fallback to Edge (supports hardware HEVC on Windows 11 without the Media Player store prompt).
+    const edgePaths = [
+      r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+      r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
+    ];
+    for (final e in edgePaths) {
+      if (await File(e).exists()) {
+        await Process.start(e, [url], mode: ProcessStartMode.detached);
+        return;
+      }
+    }
+
+    await Process.start('cmd', ['/c', 'start', '', url], mode: ProcessStartMode.detached);
   }
 
   Future<void> _previewImage(AndroidMediaItem item) async {
@@ -334,7 +410,7 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
       filtered.sort((a, b) => b.sizeBytes.compareTo(a.sizeBytes));
     }
 
-    final visible = filtered.take(200).toList();
+    final visible = filtered;
     final totalBytes = _items.fold<int>(0, (s, i) => s + i.sizeBytes);
 
     return Padding(
@@ -342,28 +418,35 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Phone Gallery, Videos & Files', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-                  Text('${dev.manufacturer} ${dev.model} • ${_items.length} files (${formatBytes(totalBytes)})',
-                      style: const TextStyle(fontSize: 13, color: NexusColors.textSecondary)),
-                ],
-              ),
-              Wrap(
-                spacing: 8,
-                children: [
-                  NexusButton(label: '1-Click Copy All to PC', icon: Icons.folder_copy, primary: true, onPressed: _busy ? null : () => _backupAll(false)),
-                  NexusButton(label: '1-Click Move All to PC', icon: Icons.drive_file_move, danger: true, onPressed: _busy ? null : () => _backupAll(true)),
-                  NexusButton(label: 'Send Files to Phone', icon: Icons.upload_file, onPressed: _busy ? null : _sendFilesToPhone),
-                  NexusButton(label: 'Send Folder to Phone', icon: Icons.drive_folder_upload, onPressed: _busy ? null : _sendFolderToPhone),
-                  NexusButton(label: _loading ? 'Scanning...' : 'Refresh', icon: Icons.refresh, onPressed: _loading ? null : _loadMedia),
-                ],
-              ),
-            ],
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 12,
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Phone Gallery, Videos & Files', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                    Text('${dev.manufacturer} ${dev.model} • ${_items.length} files (${formatBytes(totalBytes)})',
+                        style: const TextStyle(fontSize: 13, color: NexusColors.textSecondary)),
+                  ],
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    NexusButton(label: '1-Click Copy All to PC', icon: Icons.folder_copy, primary: true, onPressed: _busy ? null : () => _backupAll(false)),
+                    NexusButton(label: '1-Click Move All to PC', icon: Icons.drive_file_move, danger: true, onPressed: _busy ? null : () => _backupAll(true)),
+                    NexusButton(label: 'Send Files to Phone', icon: Icons.upload_file, onPressed: _busy ? null : _sendFilesToPhone),
+                    NexusButton(label: 'Send Folder to Phone', icon: Icons.drive_folder_upload, onPressed: _busy ? null : _sendFolderToPhone),
+                    NexusButton(label: _loading ? 'Scanning...' : 'Refresh', icon: Icons.refresh, onPressed: _loading ? null : _loadMedia),
+                  ],
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
 
@@ -373,7 +456,7 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
               padding: const EdgeInsets.all(14),
               borderColor: NexusColors.cyan,
               child: NexusProgressBar(
-                label: 'Transferring $_transferDone / $_transferTotal: $_transferFile',
+                label: '$_progressAction $_transferDone / $_transferTotal: $_transferFile',
                 valueText: '${((_transferDone / _transferTotal) * 100).round()}%',
                 progress: _transferDone / _transferTotal,
               ),
@@ -509,9 +592,36 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                         onPressed: _busy
                             ? null
                             : () async {
-                                final res = await widget.adb.deleteMultiple(dev.id, _selected.toList());
+                                final targets = _selected.toList();
+                                setState(() {
+                                  _busy = true;
+                                  _progressAction = 'Deleting';
+                                  _transferDone = 0;
+                                  _transferTotal = targets.length;
+                                  _transferFile = 'Starting...';
+                                });
+                                final res = await widget.adb.deleteMultiple(
+                                  dev.id,
+                                  targets,
+                                  onProgress: (done, total, file) {
+                                    if (mounted) {
+                                      setState(() {
+                                        _transferDone = done;
+                                        _transferTotal = total;
+                                        _transferFile = file;
+                                      });
+                                    }
+                                  },
+                                );
+                                if (mounted) {
+                                  setState(() {
+                                    _busy = false;
+                                    _progressAction = 'Transferring';
+                                    _transferTotal = 0;
+                                  });
+                                }
                                 widget.onToast(res.message, error: !res.ok);
-                                if (res.ok) _loadMedia();
+                                if (res.ok && res.data != null) _removeItemsLocally(res.data!);
                               },
                       ),
                     ],
@@ -538,6 +648,11 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                           final item = visible[idx];
                           final isSel = _selected.contains(item.path);
                           final thumb = _thumbs[item.path];
+                          if (thumb == null &&
+                              (item.category == AndroidMediaCategory.images ||
+                                  item.category == AndroidMediaCategory.videos)) {
+                            _requestThumb(dev.id, item);
+                          }
                           return NexusCard(
                             padding: const EdgeInsets.all(10),
                             borderColor: isSel ? NexusColors.cyan : NexusColors.border,
@@ -548,10 +663,14 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                                 Expanded(
                                   child: InkWell(
                                     onTap: () {
-                                      if (_selected.isNotEmpty || item.category != AndroidMediaCategory.images) {
+                                      if (_selected.isNotEmpty) {
                                         setState(() => isSel ? _selected.remove(item.path) : _selected.add(item.path));
-                                      } else {
+                                      } else if (item.category == AndroidMediaCategory.images) {
                                         _previewImage(item);
+                                      } else if (item.category == AndroidMediaCategory.videos) {
+                                        _previewVideo(item);
+                                      } else {
+                                        setState(() => isSel ? _selected.remove(item.path) : _selected.add(item.path));
                                       }
                                     },
                                     child: Stack(
@@ -565,8 +684,35 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                                           ),
                                           clipBehavior: Clip.antiAlias,
                                           child: thumb != null
-                                              ? Image.memory(thumb, fit: BoxFit.cover)
-                                              : Center(child: Text(item.ext.toUpperCase(), style: const TextStyle(color: NexusColors.textMuted))),
+                                              ? Stack(
+                                                  fit: StackFit.expand,
+                                                  children: [
+                                                    Image.memory(thumb, fit: BoxFit.cover, cacheWidth: 400),
+                                                    if (item.category == AndroidMediaCategory.videos)
+                                                      Center(
+                                                        child: Container(
+                                                          decoration: BoxDecoration(
+                                                            color: Colors.black.withValues(alpha: 0.55),
+                                                            shape: BoxShape.circle,
+                                                          ),
+                                                          padding: const EdgeInsets.all(6),
+                                                          child: const Icon(Icons.play_arrow, size: 28, color: Colors.white),
+                                                        ),
+                                                      ),
+                                                  ],
+                                                )
+                                              : Center(
+                                                  child: item.category == AndroidMediaCategory.videos
+                                                      ? Column(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            const Icon(Icons.play_circle_outline, size: 36, color: NexusColors.cyan),
+                                                            const SizedBox(height: 4),
+                                                            Text(item.ext.toUpperCase(), style: const TextStyle(color: NexusColors.textMuted, fontSize: 11)),
+                                                          ],
+                                                        )
+                                                      : Text(item.ext.toUpperCase(), style: const TextStyle(color: NexusColors.textMuted)),
+                                                ),
                                         ),
                                         Positioned(
                                           top: 4,
@@ -605,6 +751,9 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                                     if (item.category == AndroidMediaCategory.images) ...[
                                       NexusButton(label: '', icon: Icons.visibility, small: true, onPressed: () => _previewImage(item)),
                                       const SizedBox(width: 6),
+                                    ] else if (item.category == AndroidMediaCategory.videos) ...[
+                                      NexusButton(label: '', icon: Icons.play_arrow, small: true, onPressed: () => _previewVideo(item)),
+                                      const SizedBox(width: 6),
                                     ],
                                     Expanded(
                                       child: NexusButton(
@@ -629,7 +778,7 @@ class _PhoneMediaScreenState extends State<PhoneMediaScreen> {
                                       onPressed: () async {
                                         final res = await widget.adb.deleteFile(dev.id, item.path);
                                         widget.onToast(res.message, error: !res.ok);
-                                        if (res.ok) _loadMedia();
+                                        if (res.ok) _removeItemsLocally([item.path]);
                                       },
                                     ),
                                   ],

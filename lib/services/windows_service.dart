@@ -6,27 +6,38 @@ import '../utils/process_runner.dart';
 class WindowsService {
   Future<WindowsSystemOverview> getSystemOverview() async {
     const ps = r'''
-$os = Get-CimInstance Win32_OperatingSystem
-$cs = Get-CimInstance Win32_ComputerSystem
-$drives = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
-  @{
-    letter = $_.DeviceID
-    label = if ($_.VolumeName) { $_.VolumeName } else { 'Local Disk' }
-    totalBytes = [int64]$_.Size
-    freeBytes = [int64]$_.FreeSpace
-  }
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName Microsoft.VisualBasic
+$ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+$totalMem = [math]::Round($ci.TotalPhysicalMemory / 1GB, 1)
+$freeMem = [math]::Round($ci.AvailablePhysicalMemory / 1GB, 1)
+$nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$osName = if ($nt.ProductName) {
+  $build = [int]$nt.CurrentBuildNumber
+  $name = if ($build -ge 22000) { $nt.ProductName -replace 'Windows 10', 'Windows 11' } else { $nt.ProductName }
+  if ($nt.DisplayVersion) { "$name ($($nt.DisplayVersion))" } else { $name }
+} else {
+  [System.Environment]::OSVersion.VersionString
 }
-$uptime = (Get-Date) - $os.LastBootUpTime
+$drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object {
+  @{
+    letter = $_.Name.TrimEnd('\')
+    label = if ($_.VolumeLabel) { $_.VolumeLabel } else { 'Local Disk' }
+    totalBytes = [int64]$_.TotalSize
+    freeBytes = [int64]$_.AvailableFreeSpace
+  }
+})
+$uptimeHours = [math]::Round([Environment]::TickCount64 / 3600000.0, 1)
 @{
-  hostname = $cs.Name
-  osName = $os.Caption
-  uptimeHours = [math]::Round($uptime.TotalHours, 1)
-  totalMemoryGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-  freeMemoryGb = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+  hostname = $env:COMPUTERNAME
+  osName = $osName
+  uptimeHours = $uptimeHours
+  totalMemoryGb = $totalMem
+  freeMemoryGb = $freeMem
   drives = @($drives)
 } | ConvertTo-Json -Depth 4 -Compress
 ''';
-    final res = await runPowerShell(ps, timeout: const Duration(seconds: 15));
+    final res = await runPowerShell(ps, timeout: const Duration(seconds: 20));
     try {
       final map = jsonDecode(res.stdout.trim()) as Map<String, dynamic>;
       final drivesRaw = (map['drives'] as List?) ?? [];

@@ -49,4 +49,5 @@ app.*.map.json
 
 # Installer outputs & leftover build dir
 /release/*.exe
+/installer/vc_redist.x64.exe
 /appnexus_flutter/

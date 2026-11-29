@@ -75,12 +75,12 @@ class _AppShellState extends State<AppShell> {
   String _adbVersion = 'Checking...';
 
   static const _navItems = [
-    (icon: Icons.dashboard_outlined, label: 'Overview', title: 'Overview'),
-    (icon: Icons.smartphone, label: 'Android Apps', title: 'Android Phone — Usage, Install & Uninstall'),
-    (icon: Icons.photo_library_outlined, label: 'Phone Gallery & Files', title: 'Phone Gallery, Videos, Audio & Files'),
-    (icon: Icons.qr_code_2, label: 'Direct Connect', title: 'Direct Connect — Wi-Fi QR & USB MTP (No USB Debugging)'),
-    (icon: Icons.laptop, label: 'Windows PC', title: 'Windows PC — Usage, WinGet & Startup'),
-    (icon: Icons.auto_awesome, label: 'Cache & Tools', title: 'Cache Cleaner & Device Utilities'),
+    (section: null, icon: Icons.dashboard_outlined, label: 'Overview', title: 'Overview'),
+    (section: 'MOBILE', icon: Icons.smartphone, label: 'Android Apps', title: 'Android Phone — Usage, Install & Uninstall'),
+    (section: null, icon: Icons.photo_library_outlined, label: 'Phone Gallery & Files', title: 'Phone Gallery, Videos, Audio & Files'),
+    (section: null, icon: Icons.qr_code_2, label: 'Direct Connect', title: 'Direct Connect — Wi-Fi QR & USB MTP (No USB Debugging)'),
+    (section: 'PC & TOOLS', icon: Icons.laptop, label: 'Windows PC', title: 'Windows PC — Usage, WinGet & Startup'),
+    (section: null, icon: Icons.auto_awesome, label: 'Cache & Tools', title: 'Cache Cleaner & Device Utilities'),
   ];
 
   @override
@@ -176,44 +176,65 @@ class _AppShellState extends State<AppShell> {
                 ),
                 // Nav items
                 Expanded(
-                  child: Column(
-                    children: List.generate(_navItems.length, (i) {
-                      final item = _navItems[i];
-                      final active = _tab == i;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: InkWell(
-                          onTap: () => setState(() => _tab = i),
-                          borderRadius: BorderRadius.circular(10),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: active ? NexusColors.accent.withValues(alpha: 0.16) : Colors.transparent,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: active ? NexusColors.accent.withValues(alpha: 0.35) : Colors.transparent,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(item.icon, size: 17, color: active ? const Color(0xFFC7D2FE) : NexusColors.textSecondary),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    item.label,
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: active ? const Color(0xFFC7D2FE) : NexusColors.textSecondary,
-                                    ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: List.generate(_navItems.length, (i) {
+                        final item = _navItems[i];
+                        final active = _tab == i;
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (item.section != null)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 12, top: 12, bottom: 6),
+                                child: Text(
+                                  item.section!,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 1.1,
+                                    color: NexusColors.textMuted,
                                   ),
                                 ),
-                              ],
+                              ),
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: InkWell(
+                                onTap: () => setState(() => _tab = i),
+                                borderRadius: BorderRadius.circular(10),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: active ? NexusColors.accent.withValues(alpha: 0.16) : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: active ? NexusColors.accent.withValues(alpha: 0.35) : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(item.icon, size: 17, color: active ? const Color(0xFFC7D2FE) : NexusColors.textSecondary),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          item.label,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: active ? const Color(0xFFC7D2FE) : NexusColors.textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      );
-                    }),
+                          ],
+                        );
+                      }),
+                    ),
                   ),
                 ),
                 // Footer status

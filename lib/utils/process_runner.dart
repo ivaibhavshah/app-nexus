@@ -31,6 +31,12 @@ Future<ExecOutput> runProcess(
   }
 }
 
+String _resolvePowerShell() {
+  const sysPs = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe';
+  if (File(sysPs).existsSync()) return sysPs;
+  return 'powershell.exe';
+}
+
 Future<ExecOutput> runPowerShell(
   String script, {
   Duration timeout = const Duration(seconds: 30),
@@ -43,7 +49,7 @@ Future<ExecOutput> runPowerShell(
   }
   final encoded = base64Encode(bytes);
   return runProcess(
-    'powershell.exe',
+    _resolvePowerShell(),
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
     timeout: timeout,
   );

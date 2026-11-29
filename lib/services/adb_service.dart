@@ -5,6 +5,7 @@ import '../utils/process_runner.dart';
 
 class AdbService {
   String? _cachedAdbPath;
+  HttpServer? _streamServer;
 
   Future<String> resolveAdbPath() async {
     if (_cachedAdbPath != null) return _cachedAdbPath!;
@@ -180,6 +181,7 @@ class AdbService {
       runAdb(['-s', deviceId, 'shell', 'pm list packages -d'], timeout: const Duration(seconds: 10)),
       runAdb(['-s', deviceId, 'shell', 'dumpsys usagestats'], timeout: const Duration(seconds: 20)),
       runAdb(['-s', deviceId, 'shell', "dumpsys meminfo | sed -n '/Total PSS by process:/,/Total PSS by OOM/p'"], timeout: const Duration(seconds: 15)),
+      runAdb(['-s', deviceId, 'shell', 'dumpsys diskstats'], timeout: const Duration(seconds: 10)),
     ]);
 
     if (results[0].code != 0) return [];
@@ -221,6 +223,8 @@ class AdbService {
       );
     }
 
+    final storageMap = _parseDiskStats(results[5].stdout);
+
     final apps = <AndroidAppInfo>[];
     for (final line in results[0].stdout.split(RegExp(r'\r?\n'))) {
       final clean = line.trim();
@@ -243,6 +247,7 @@ class AdbService {
         totalTimeForegroundMs: usage?.totalMs ?? 0,
         launchCount: usage?.launches ?? 0,
         memoryMb: ((memMap[pkg] ?? 0) * 10).round() / 10.0,
+        storageBytes: storageMap[pkg] ?? 0,
         apkPath: apkPath,
       ));
     }
@@ -255,6 +260,39 @@ class AdbService {
       return a.label.compareTo(b.label);
     });
     return apps;
+  }
+
+  Map<String, int> _parseDiskStats(String stdout) {
+    final pkgMatch = RegExp(r'Package Names:\s*\[([^\]]+)\]').firstMatch(stdout);
+    final appMatch = RegExp(r'App Sizes:\s*\[([^\]]+)\]').firstMatch(stdout);
+    final dataMatch = RegExp(r'App Data Sizes:\s*\[([^\]]+)\]').firstMatch(stdout);
+    final cacheMatch = RegExp(r'Cache Sizes:\s*\[([^\]]+)\]').firstMatch(stdout);
+    if (pkgMatch == null || appMatch == null) return {};
+
+    final pkgs = pkgMatch
+        .group(1)!
+        .split(',')
+        .map((s) => s.trim().replaceAll('"', ''))
+        .toList();
+    List<int> parseInts(RegExpMatch? m) {
+      if (m == null) return const [];
+      return m.group(1)!.split(',').map((s) => int.tryParse(s.trim()) ?? 0).toList();
+    }
+
+    final appSizes = parseInts(appMatch);
+    final dataSizes = parseInts(dataMatch);
+    final cacheSizes = parseInts(cacheMatch);
+
+    final out = <String, int>{};
+    for (var i = 0; i < pkgs.length; i++) {
+      final pkg = pkgs[i];
+      if (pkg.isEmpty) continue;
+      final a = i < appSizes.length ? appSizes[i] : 0;
+      final d = i < dataSizes.length ? dataSizes[i] : 0;
+      final c = i < cacheSizes.length ? cacheSizes[i] : 0;
+      out[pkg] = a + d + c;
+    }
+    return out;
   }
 
   Future<ActionResult<void>> installApk(String deviceId, String apkPath) async {
@@ -455,12 +493,32 @@ class AdbService {
   }
 
   Future<List<AndroidMediaItem>> listMedia(String deviceId) async {
+    const dirs =
+        '/storage/emulated/0/DCIM /storage/emulated/0/Pictures /storage/emulated/0/Movies /storage/emulated/0/Music /storage/emulated/0/Download /storage/emulated/0/Documents';
     const cmd =
-        'find /sdcard/DCIM /sdcard/Pictures /sdcard/Movies /sdcard/Music /sdcard/Download /sdcard/Documents -maxdepth 5 -type f ! -name ".*" 2>/dev/null -exec stat -c "%s|%Y|%n" {} +';
-    final res = await runAdb(['-s', deviceId, 'shell', cmd], timeout: const Duration(seconds: 25));
+        'for d in $dirs; do [ -d "\$d" ] && find "\$d" -maxdepth 5 -type f ! -name ".*" -exec stat -c "%s|%Y|%n" {} + 2>/dev/null; done';
+    final res = await runAdb(['-s', deviceId, 'shell', cmd], timeout: const Duration(seconds: 60));
 
+    final items = _parseStatMediaLines(res.stdout);
+
+    // Fallback to Android MediaStore if find/stat returned nothing (e.g. Samsung FUSE/timeout).
+    if (items.isEmpty) {
+      final msRes = await runAdb([
+        '-s',
+        deviceId,
+        'shell',
+        'content query --uri content://media/external/file --projection _data:_size:date_modified',
+      ], timeout: const Duration(seconds: 30));
+      items.addAll(_parseMediaStoreLines(msRes.stdout));
+    }
+
+    items.sort((a, b) => b.modifiedEpochSec.compareTo(a.modifiedEpochSec));
+    return items;
+  }
+
+  List<AndroidMediaItem> _parseStatMediaLines(String stdout) {
     final items = <AndroidMediaItem>[];
-    for (final line in res.stdout.split(RegExp(r'\r?\n'))) {
+    for (final line in stdout.split(RegExp(r'\r?\n'))) {
       final t = line.trim();
       if (t.isEmpty) continue;
       final s1 = t.indexOf('|');
@@ -472,21 +530,67 @@ class AdbService {
       final fPath = t.substring(s2 + 1).trim();
       if (fPath.isEmpty || fPath.contains('/.thumbnails/')) continue;
 
-      final name = fPath.split('/').last;
-      final dot = name.lastIndexOf('.');
-      final ext = dot != -1 ? name.substring(dot + 1).toLowerCase() : '';
-      items.add(AndroidMediaItem(
-        path: fPath,
-        name: name,
-        category: _classifyMedia(fPath, ext),
-        sizeBytes: size,
-        modifiedEpochSec: mtime,
-        ext: ext,
-      ));
+      items.add(_buildMediaItem(fPath, size, mtime));
+    }
+    return items;
+  }
+
+  List<AndroidMediaItem> _parseMediaStoreLines(String stdout) {
+    final items = <AndroidMediaItem>[];
+    final rowRe = RegExp(r'_data=([^,]+),\s*_size=(\d+|NULL),\s*date_modified=(\d+|NULL)');
+    for (final line in stdout.split(RegExp(r'\r?\n'))) {
+      final m = rowRe.firstMatch(line);
+      if (m == null) continue;
+      final fPath = m.group(1)!.trim();
+      if (fPath.isEmpty || fPath.contains('/.thumbnails/') || fPath.split('/').last.startsWith('.')) {
+        continue;
+      }
+      final size = int.tryParse(m.group(2) ?? '') ?? 0;
+      final mtime = int.tryParse(m.group(3) ?? '') ?? 0;
+      items.add(_buildMediaItem(fPath, size, mtime));
+    }
+    return items;
+  }
+
+  AndroidMediaItem _buildMediaItem(String fPath, int size, int mtime) {
+    final name = fPath.split('/').last;
+    final dot = name.lastIndexOf('.');
+    final ext = dot != -1 ? name.substring(dot + 1).toLowerCase() : '';
+    return AndroidMediaItem(
+      path: fPath,
+      name: name,
+      category: _classifyMedia(fPath, ext),
+      sizeBytes: size,
+      modifiedEpochSec: mtime,
+      ext: ext,
+    );
+  }
+
+  Future<Map<String, String>> listVideoThumbnails(String deviceId) async {
+    const cmd =
+        'content query --uri content://media/external/video/media --projection _id:_data; echo "---THUMBS---"; content query --uri content://media/external/video/thumbnails --projection video_id:_data';
+    final res = await runAdb(['-s', deviceId, 'shell', cmd], timeout: const Duration(seconds: 15));
+    if (res.stdout.trim().isEmpty) return {};
+
+    final parts = res.stdout.split('---THUMBS---');
+    if (parts.length < 2) return {};
+
+    final idToVideo = <String, String>{};
+    final mediaRe = RegExp(r'_id=(\d+),\s*_data=([^\r\n]+)');
+    for (final m in mediaRe.allMatches(parts[0])) {
+      idToVideo[m.group(1)!] = m.group(2)!.trim();
     }
 
-    items.sort((a, b) => b.modifiedEpochSec.compareTo(a.modifiedEpochSec));
-    return items;
+    final videoToThumb = <String, String>{};
+    final thumbRe = RegExp(r'video_id=(\d+),\s*_data=([^\r\n]+)');
+    for (final m in thumbRe.allMatches(parts[1])) {
+      final vidPath = idToVideo[m.group(1)!];
+      final thumbPath = m.group(2)!.trim();
+      if (vidPath != null && thumbPath.isNotEmpty && thumbPath != 'NULL') {
+        videoToThumb[vidPath] = thumbPath;
+      }
+    }
+    return videoToThumb;
   }
 
   Future<Uint8List?> previewImageBytes(String deviceId, String remotePath) async {
@@ -497,6 +601,88 @@ class AdbService {
       return Uint8List.fromList(p.stdout as List<int>);
     }
     return null;
+  }
+
+  Future<String> startVideoStreamUrl(String deviceId, AndroidMediaItem item) async {
+    await _streamServer?.close(force: true);
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _streamServer = server;
+    final adb = await resolveAdbPath();
+    final safe = item.path.replaceAll('"', '\\"');
+    final total = item.sizeBytes;
+
+    server.listen((HttpRequest req) async {
+      try {
+        final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+        int start = 0;
+        int end = total > 0 ? total - 1 : 0;
+        bool isRange = false;
+
+        if (rangeHeader != null && rangeHeader.startsWith('bytes=') && total > 0) {
+          isRange = true;
+          final parts = rangeHeader.substring(6).split('-');
+          start = int.tryParse(parts[0]) ?? 0;
+          if (parts.length > 1 && parts[1].isNotEmpty) {
+            end = (int.tryParse(parts[1]) ?? end).clamp(start, total - 1);
+          }
+        }
+
+        final mime = switch (item.ext) {
+          'webm' => 'video/webm',
+          'mkv' => 'video/x-matroska',
+          'mov' => 'video/quicktime',
+          'avi' => 'video/x-msvideo',
+          _ => 'video/mp4',
+        };
+
+        req.response.headers.set(HttpHeaders.contentTypeHeader, mime);
+        req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        if (total > 0) {
+          final len = end - start + 1;
+          req.response.headers.contentLength = len;
+          if (isRange) {
+            req.response.statusCode = HttpStatus.partialContent;
+            req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$total');
+          }
+        }
+
+        if (req.method == 'HEAD') {
+          await req.response.close();
+          return;
+        }
+
+        final remoteCmd = start > 0 ? 'tail -c +${start + 1} "$safe"' : 'cat "$safe"';
+        final proc = await Process.start(adb, ['-s', deviceId, 'exec-out', remoteCmd]);
+        final maxBytes = total > 0 ? (end - start + 1) : -1;
+        int sent = 0;
+        try {
+          await for (final chunk in proc.stdout) {
+            if (maxBytes >= 0 && sent + chunk.length > maxBytes) {
+              final remain = maxBytes - sent;
+              if (remain > 0) req.response.add(chunk.sublist(0, remain));
+              break;
+            }
+            req.response.add(chunk);
+            sent += chunk.length;
+          }
+          await req.response.flush();
+        } catch (_) {
+          // Client closed connection early (e.g. seek/stop).
+        } finally {
+          proc.kill();
+          try {
+            await req.response.close();
+          } catch (_) {}
+        }
+      } catch (_) {
+        try {
+          await req.response.close();
+        } catch (_) {}
+      }
+    });
+
+    final encodedName = Uri.encodeComponent(item.name);
+    return 'http://127.0.0.1:${server.port}/$encodedName';
   }
 
   Future<String> _uniqueDestPath(String baseDir, String fileName) async {
@@ -581,12 +767,24 @@ class AdbService {
     );
   }
 
-  Future<ActionResult<void>> deleteMultiple(String deviceId, List<String> remotePaths) async {
-    var deleted = 0;
-    for (final p in remotePaths) {
+  Future<ActionResult<List<String>>> deleteMultiple(
+    String deviceId,
+    List<String> remotePaths, {
+    void Function(int done, int total, String currentFile)? onProgress,
+  }) async {
+    final deletedPaths = <String>[];
+    for (var i = 0; i < remotePaths.length; i++) {
+      final p = remotePaths[i];
+      final name = p.split('/').last;
+      onProgress?.call(i, remotePaths.length, name);
       final res = await deleteFile(deviceId, p);
-      if (res.ok) deleted++;
+      if (res.ok) deletedPaths.add(p);
+      onProgress?.call(i + 1, remotePaths.length, name);
     }
-    return ActionResult(ok: deleted > 0, message: 'Deleted $deleted of ${remotePaths.length} file(s).');
+    return ActionResult(
+      ok: deletedPaths.isNotEmpty,
+      message: 'Deleted ${deletedPaths.length} of ${remotePaths.length} file(s).',
+      data: deletedPaths,
+    );
   }
 }
