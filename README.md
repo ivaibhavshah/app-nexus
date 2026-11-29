@@ -2,6 +2,9 @@
 
 A native **Flutter Windows** desktop application to manage your **Android phone (via ADB or Direct Wi-Fi QR / USB MTP)** and **Windows PC apps & caches** from one place.
 
+## Download
+- **Latest Windows Installer**: [GitHub Releases](https://github.com/ivaibhavshah/app-nexus/releases/latest) (all versions: [Releases](https://github.com/ivaibhavshah/app-nexus/releases))
+
 ## Features
 - **Overview**: Live Windows PC RAM/drives + Android phone RAM, storage, battery, screenshot capture, and Wireless ADB pairing.
 - **Android Apps**: Category segregation, usage time, live RAM (`dumpsys meminfo`), APK install, uninstall/disable (with OEM fallback), force stop, and cache trim.
