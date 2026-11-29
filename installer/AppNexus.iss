@@ -1,12 +1,16 @@
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
+
 [Setup]
 AppId={{8D6E4A2B-9F1C-4E7A-B1C3-2D5E8F9A01B2}
 AppName=AppNexus
-AppVersion=1.0.0
+AppVersion={#MyAppVersion}
 AppPublisher=AppNexus
 DefaultDirName={autopf}\AppNexus
 DefaultGroupName=AppNexus
 OutputDir=..\release
-OutputBaseFilename=AppNexus-Setup-v1.0.0
+OutputBaseFilename=AppNexus-Setup-v{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
